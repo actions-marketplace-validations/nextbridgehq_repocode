@@ -7,6 +7,38 @@ This project uses [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [Unreleased]
+
+---
+
+## [0.4.0] — 2026-10-12
+
+### Added
+
+- `--query-file <path>` reads the query from a file, so a whole issue or stack trace can drive ranking. It is too long for `--query` on Windows.
+
+- With a query, a large file near the top of the ranking that does not fit whole can now arrive as its signatures plus the bodies of the symbols the query is about (1, 3 or 8 of them), with markers such as `# ... [12 lines omitted: L40-L51] ...` that name the omitted line ranges. Symbols are found with tree-sitter (Python, TypeScript/JavaScript, Go, Rust, Java; the grammars ship with the package). The new `focus` level sits between full text and the signature-only skeleton, and it only spends budget that is left after every file has been upgraded as far as it could without it, so the set of included files and every file that was delivered whole before are unchanged. On 274 SWE-bench Lite instances at 50k it raised the share of patches whose changed lines are present in the pack from 66.8% to 68.2% (whole-issue query) and 59.5% to 60.6% (title query), with no instance getting worse and usable recall unchanged.
+
+### Changed
+
+- Benchmark results and methodology are now published in `BENCHMARKS.md` and summarised in the README, with the held-out check, the 25k and 100k budgets, and the caveats stated alongside the numbers. The README previously said no accuracy number was published. The harness that produced them, `packages/bench`, is now tracked (private, never published to npm) with a README on how to run it, and runs in CI with the other packages.
+- With a query, files that import or are imported by one of the 12 top-ranked files now rise by a tenth of that file's score. The file a bug is in is often one import away from the file the query names strongly, and it used to land just past the cut. On 274 SWE-bench Lite instances at 50k, patch-ready rose from 70.8% to 72.6% with the whole issue as the query (10 instances gained, 5 lost) and from 61.7% to 63.5% with the title (7 gained, 2 lost), mostly django. Boosts of 0.2 or more, or fewer than 8 seeds, lost more than they gained.
+- A file named in a query by its installed path now counts as a named file. A traceback such as `/usr/lib/python3.10/site-packages/matplotlib/colors.py` names `lib/matplotlib/colors.py`, but only repo paths ending with the mention matched before. A reproduction's plain `import matplotlib.pyplot as plt` no longer counts as naming `pyplot.py`; across the 274 instances such mentions were right in 0 of 10 cases and pinned `pyplot.py` to rank 1 on eight matplotlib issues. On the 49 instances where this changes the match, whole-issue patch-ready gained 4 (matplotlib 24970, 25498 and 26020, sympy 23117) and lost 1 (django-12113, whose traceback names 12 files and not the one to change); title-query results are unchanged.
+- With a query, a top-ranked file whose whole text costs more than 60% of the budget is delivered whole only after every other file has been upgraded, instead of first. A wrong top file delivered whole used to starve the correct file ranked below it. On 274 SWE-bench Lite instances at 50k, whole-issue patch-ready rose from 68.2% to 69.7% (4 instances gained, none lost, mostly matplotlib) and title-query patch-ready from 60.6% to 61.7% (4 gained, 1 lost).
+- Query ranking rewritten. BM25 replaces TF-IDF. The tokenizer splits camelCase and snake_case identifiers, applies light stemming, and drops English filler and language keywords. File-name, definition, import and comment matches are weighted by term rarity and work across languages; they previously recognised only JavaScript/TypeScript syntax. A path or dotted module named in the query ranks that file first. Changelogs are down-weighted. Scores are normalised by saturation against the median match instead of percentiles, so strong evidence keeps its lead.
+- With a query, 85% of the budget is held back from admission and spent upgrading the highest-ranked files to full content, in rank order. Previously admission filled the budget with cheap versions of ~80 files, so the top-ranked file arrived at about 10% of its content. The top-ranked file is always admitted; the hold-back applies to the rest. A query pack is now a handful of whole files plus a light tail (about 10 files at 50k, down from about 80) instead of a wide pack of fragments. On 158 SWE-bench Lite instances at 50k, usable recall with a title query went from 39% to 62%.
+- Query scores are normalised against the 90th percentile of matching files rather than the median, and import centrality carries 15% of the blended score instead of 30% when a query is given. Vendored packages (chardet, urllib3) no longer outrank the file a query names.
+- A query with a body (a whole issue passed via `--query-file`) is shaped before scoring: title terms count five times as much as body terms, terms found in more than 30% of files are dropped, and only the 40 most distinctive terms are kept. On the same instances this raised ranking R@10 with the whole issue from 51.9% to 57.6%.
+
+### Fixed
+
+- A failed cache write no longer fails the pack. On Windows, replacing `.repocode/cache.json` fails with `EPERM` while another repocode process has it open, which surfaced as an error from the CLI or MCP server when two ran against one repository at once. The write is retried briefly and, if it still fails, skipped with a warning; the entries stay pending for the next save.
+- File discovery and the import-graph pass crawled every file inside directories that only `.gitignore` excludes (`venv/`, `target/`, generated trees) before filtering them out one by one. They are now pruned from the walk, about 4x faster on a repository with 40,000 files in an ignored directory. Pruning is skipped when any ignore pattern is a negation, since the walk cannot honour `!keep/`.
+- `--query` had almost no effect on what was packed. Pass-2 ranking divided the query-reranked score by file size, so any file larger than a few hundred tokens fell below empty `__init__.py` files regardless of how well it matched. With a query, pass 2 now blends the query score with import centrality only.
+- Python import resolution missed most real-world imports: packages kept under `src/` or `lib/`, packages imported via `__init__.py`, `from package import submodule`, parenthesised multi-line imports, `from . import sibling`, and comma-separated `import a, b`. On pytest only 11 of 235 files resolved. The file-cache version is bumped so stale resolutions are discarded.
+
+---
+
 ## [0.3.0] — 2026-08-31
 
 ### Added
@@ -78,6 +110,7 @@ Ranking was evaluated internally against SWE-bench Lite (held-out instances, 50k
 
 ---
 
+[0.4.0]: https://github.com/nextbridgehq/repocode/releases/tag/v0.4.0
 [0.3.0]: https://github.com/nextbridgehq/repocode/releases/tag/v0.3.0
 [0.2.0]: https://github.com/nextbridgehq/repocode/releases/tag/v0.2.0
 [0.1.0]: https://github.com/nextbridgehq/repocode/releases/tag/v0.1.0

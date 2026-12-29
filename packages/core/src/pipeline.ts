@@ -6,6 +6,7 @@ import type { RepoCodeConfig, PackResult, TokenBudget, ExcludedFile, TUIFile, TU
 import { discoverFiles } from './discovery/fileDiscovery.js';
 import { rankPass1 } from './ranking/pass1Ranker.js';
 import { rankPass2, densityScaleFor } from './ranking/pass2Ranker.js';
+import { neighborBoost, NEIGHBOR_BOOST_DEFAULTS } from './ranking/neighborBoost.js';
 import { buildGraph } from './ranking/graphBuilder.js';
 import { fitToBudget } from './budget/budgetFitter.js';
 import { computeBudget } from './budget/computeBudget.js';
@@ -114,6 +115,11 @@ function assembleAndFormat(
   return formatOutput(ctx, config.output.format);
 }
 
+
+/** Share of the budget a query run holds back from admission so the top-ranked files can be upgraded
+ *  to whole files. Tuned on SWE-bench Lite at 50k; see CHANGELOG. */
+const QUERY_UPGRADE_RESERVE = 0.85;
+
 export async function runPipeline(
   config: RepoCodeConfig,
   options?: { cache?: FileCache },
@@ -126,10 +132,12 @@ export async function runPipeline(
   // can reuse it instead of re-reading all source files a second time.
   let prebuiltImportMap: Map<string, string[]> | undefined;
   let cachedCentralityMap: Map<string, number> | undefined;
+  let importsByFile: Record<string, string[]> | undefined;
   if (config.git && config.graphDepth > 0) {
     const earlyGraph = await buildGraph(config.root, config.ignore, cache);
     prebuiltImportMap = new Map(Object.entries(earlyGraph.imports));
     cachedCentralityMap = earlyGraph.centralityMap;
+    importsByFile = earlyGraph.imports;
   }
 
   // Stage 1: Discovery
@@ -239,7 +247,13 @@ export async function runPipeline(
   // Stage 1.5: Graph analysis — centrality map (reuse pre-stage result if git mode already called buildGraph)
   let centralityMap: Map<string, number> | undefined;
   if (config.graphDepth > 0) {
-    centralityMap = cachedCentralityMap ?? (await buildGraph(config.root, config.ignore, cache)).centralityMap;
+    if (cachedCentralityMap) {
+      centralityMap = cachedCentralityMap;
+    } else {
+      const graph = await buildGraph(config.root, config.ignore, cache);
+      centralityMap = graph.centralityMap;
+      importsByFile = graph.imports;
+    }
   }
 
   // Stage 2: Pass 1 Ranking
@@ -287,11 +301,17 @@ export async function runPipeline(
   // budget can only extend the candidate set, never reorder it.
   // The density scale likewise comes from the whole set, so the blend is a property of the
   // repo rather than of whichever subset happens to be in hand.
+  // With a query, the reranked score already encodes relevance; density would divide it by
+  // file size and bury every large match (see rankPass2).
   const pass2Ranked = rankPass2(
-    reranked, config.ranking.pinned, centralityMap, densityScaleFor(reranked),
+    reranked, config.ranking.pinned, centralityMap, densityScaleFor(reranked), !config.query,
   );
+  // With a query, files one import away from the top matches move up (see neighborBoost).
+  const ordered = config.query && importsByFile
+    ? neighborBoost(pass2Ranked, importsByFile, { pinned: config.ranking.pinned, ...NEIGHBOR_BOOST_DEFAULTS })
+    : pass2Ranked;
 
-  const { candidates, dropped, budget } = computeBudget(pass2Ranked, config, instructionContent);
+  const { candidates, dropped, budget } = computeBudget(ordered, config, instructionContent);
   allExcluded.push(...dropped);
 
   if (config.verbose && candidates.length > 2000) {
@@ -315,6 +335,10 @@ export async function runPipeline(
       llmBudgetTokens: config.llm?.budgetTokens,
       securityMode: config.security.enabled ? config.security.mode : undefined,
       concurrency: config.concurrency,
+      // With a query the top of the ranking is what the task needs; give it whole files.
+      upgradeOrder: config.query ? 'depth' : 'breadth',
+      upgradeReserve: config.query ? QUERY_UPGRADE_RESERVE : undefined,
+      focusQuery: config.query,
     },
     budget
   ).finally(() => llmCache?.save());

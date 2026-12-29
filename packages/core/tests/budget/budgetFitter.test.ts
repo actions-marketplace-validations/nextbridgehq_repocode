@@ -7,6 +7,9 @@ import { fileURLToPath } from 'url';
 import fs from 'fs';
 import os from 'os';
 import { estimateFast } from '../../src/tokens/fastEstimator.js';
+import { estimateAccurateBatch } from '../../src/tokens/accurateEstimator.js';
+import { buildFocus } from '../../src/budget/focus.js';
+import { compressTier1, compressTier2 } from '../../src/budget/compression.js';
 import { ZERO_SIGNALS } from '../helpers.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -112,6 +115,85 @@ function makeTieredContent(): string {
     '}',
   ].join('\n');
 }
+
+describe('fitToBudget upgradeOrder', () => {
+  // A large top-ranked file and many small ones. Breadth-first upgrading spends the headroom a
+  // step at a time across all of them, so the large file never reaches full content — measured
+  // on pytest-dev__pytest-11143, the gold file arrived with 8.9% of its content.
+  // Python content, labelled Python, so the compressors can shrink it and leave headroom.
+  const py = (p: string, content: string, score: number) => ({ ...makeRanked(p, content, score), language: 'python' });
+  const mk = () => [
+    py('order/top.py', 'def f(x):\n    return x + 1  # body\n'.repeat(300), 0.9),
+    ...Array.from({ length: 30 }, (_, i) =>
+      py(`order/small${i}.py`, `def g${i}(y):\n    return y * 2  # body\n`.repeat(20), 0.5 - i * 0.01)),
+  ];
+  const budget = { maxTokens: 9_000, reserveForResponse: 0, reserveForPrompt: 0, effectiveBudget: 9_000 };
+
+  it('depth: the top-ranked file is upgraded to full content first', async () => {
+    const { included } = await fitToBudget(mk(), { pinned: [], compress: 'partial', upgradeOrder: 'depth' }, budget);
+    expect(included.find(f => f.path === 'order/top.py')?.compressionLevel).toBe('none');
+  });
+
+  it('depth and breadth include the same set of files', async () => {
+    const depth = await fitToBudget(mk(), { pinned: [], compress: 'partial', upgradeOrder: 'depth' }, budget);
+    const breadth = await fitToBudget(mk(), { pinned: [], compress: 'partial' }, budget);
+    expect(depth.included.map(f => f.path).sort()).toEqual(breadth.included.map(f => f.path).sort());
+  });
+});
+
+describe('fitToBudget upgradeReserve', () => {
+  // pytest-dev__pytest-5227 in the benchmark: the gold file ranked 1st but arrived at 10.8% of its
+  // content. Admission filled the whole budget with cheap representations of ~80 files, so depth
+  // upgrading had no headroom to spend. Keeping a fraction back for upgrades gives the top files room.
+  const py = (p: string, content: string, score: number) => ({ ...makeRanked(p, content, score), language: 'python' });
+  const mk = () => [
+    py('res/top.py', 'def f(x):\n    return x + 1  # body\n'.repeat(300), 0.9),
+    ...Array.from({ length: 60 }, (_, i) =>
+      py(`res/small${i}.py`, `def g${i}(y):\n    return y * 2  # body\n`.repeat(20), 0.5 - i * 0.005)),
+  ];
+  const at = (n: number) => ({ maxTokens: n, reserveForResponse: 0, reserveForPrompt: 0, effectiveBudget: n });
+  const opts = (upgradeReserve?: number) => ({ pinned: [], compress: 'partial' as const, upgradeOrder: 'depth' as const, upgradeReserve });
+
+  it('without a reserve the top file stays compressed when admission fills the budget', async () => {
+    const { included } = await fitToBudget(mk(), opts(), at(7_000));
+    expect(included.find(f => f.path === 'res/top.py')?.compressionLevel).not.toBe('none');
+  });
+
+  it('with a reserve the top file is upgraded to full content', async () => {
+    const { included } = await fitToBudget(mk(), opts(0.5), at(7_000));
+    expect(included.find(f => f.path === 'res/top.py')?.compressionLevel).toBe('none');
+  });
+
+  it('stays within the budget', async () => {
+    const { included } = await fitToBudget(mk(), opts(0.5), at(7_000));
+    expect(included.reduce((s, f) => s + f.accurateTokens, 0)).toBeLessThanOrEqual(7_000);
+  });
+
+  // The reserve exists to upgrade the top files, so it must never keep the top file out: on a
+  // tiny budget a lone relevant file that fits only just was dropped entirely.
+  it('still admits the top-ranked file when it needs more than the admission share', async () => {
+    // Find the smallest budget at which the lone file fits at all, then hold it to that budget
+    // with a reserve in force.
+    let tight = 0;
+    for (let n = 50; n <= 6_000 && !tight; n += 50) {
+      const { included } = await fitToBudget(mk().slice(0, 1), opts(), at(n));
+      if (included.length) tight = n;
+    }
+    expect(tight).toBeGreaterThan(0);
+    const { included } = await fitToBudget(mk().slice(0, 1), opts(0.5), at(tight));
+    expect(included.map(f => f.path)).toEqual(['res/top.py']);
+  });
+
+  it('raising the budget only adds files, never drops one', async () => {
+    let prev = new Set<string>();
+    for (const n of [3_000, 4_000, 6_000, 8_000, 12_000, 20_000]) {
+      const { included } = await fitToBudget(mk(), opts(0.5), at(n));
+      const now = new Set(included.map(f => f.path));
+      for (const p of prev) expect(now.has(p)).toBe(true);
+      prev = now;
+    }
+  });
+});
 
 describe('budgetFitter cascade', () => {
   it('compressionLevel is "none" when file fits whole', async () => {
@@ -462,5 +544,180 @@ describe('budgetFitter concurrency and error handling', () => {
 
     stderrSpy.mockRestore();
     readFileSpy.mockRestore();
+  });
+});
+
+describe('fitToBudget focusQuery', () => {
+  // A large source file with one function the query is about. Whole, it costs far more than the
+  // budget below; skeleton plus that one body fits.
+  const bigSource = () => {
+    const fns = Array.from({ length: 90 }, (_, i) => [
+      `export function filler${i}(x: number): number {`,
+      `  const a = x + ${i};`,
+      `  const b = a * 2 + ${i};`,
+      `  const c = compute_${i}(a, b);`,
+      '  return c + b + a;',
+      '}',
+    ].join('\n'));
+    fns.splice(45, 0, [
+      'export function targetFn(x: number): number {',
+      '  const TARGET_BODY_MARKER = x * 7919;',
+      '  return TARGET_BODY_MARKER;',
+      '}',
+    ].join('\n'));
+    return fns.join('\n');
+  };
+  const opts = (focusQuery?: string, compress: 'partial' | 'tier1-regex' = 'partial') =>
+    ({ pinned: [], compress, upgradeOrder: 'depth' as const, focusQuery });
+  const budgetFor = (content: string) => {
+    const effectiveBudget = Math.floor(estimateFast(content) * 0.75);
+    return { maxTokens: effectiveBudget, reserveForResponse: 0, reserveForPrompt: 0, effectiveBudget };
+  };
+
+  it('delivers the query-relevant body of a file that does not fit whole', async () => {
+    const content = bigSource();
+    const { included } = await fitToBudget([makeRanked('src/focusbig.ts', content, 0.9)], opts('targetFn returns the wrong value'), budgetFor(content));
+    expect(included[0].compressionLevel).toBe('focus');
+    expect(included[0].content).toContain('TARGET_BODY_MARKER = x * 7919');
+    expect(included[0].content).not.toContain('compute_3(a, b)');
+  });
+
+  it('does not use focus without a focusQuery', async () => {
+    const content = bigSource();
+    const { included } = await fitToBudget([makeRanked('src/focusbig.ts', content, 0.9)], opts(undefined), budgetFor(content));
+    expect(included[0].compressionLevel).not.toBe('focus');
+  });
+
+  it('does not use focus when the compression ceiling does not allow dropping bodies', async () => {
+    const content = bigSource();
+    const { included } = await fitToBudget([makeRanked('src/focusbig.ts', content, 0.9)], opts('targetFn', 'tier1-regex'), { maxTokens: 1e6, reserveForResponse: 0, reserveForPrompt: 0, effectiveBudget: 1e6 });
+    expect(included.every(f => f.compressionLevel !== 'focus')).toBe(true);
+  });
+
+  it('leaves the set of included files unchanged', async () => {
+    const content = bigSource();
+    const files = () => [
+      makeRanked('src/focusbig.ts', content, 0.9),
+      ...Array.from({ length: 6 }, (_, i) => makeRanked(`src/other${i}.ts`, 'export const v = 1;\n'.repeat(60), 0.5 - i * 0.05)),
+    ];
+    const budget = budgetFor(content);
+    const without = await fitToBudget(files(), opts(undefined), budget);
+    const withFocus = await fitToBudget(files(), opts('targetFn'), budget);
+    expect(withFocus.included.map(f => f.path)).toEqual(without.included.map(f => f.path));
+    expect(withFocus.excluded.map(f => f.path).sort()).toEqual(without.excluded.map(f => f.path).sort());
+  });
+
+  it('never exceeds the budget', async () => {
+    const content = bigSource();
+    const budget = budgetFor(content);
+    const { included } = await fitToBudget([makeRanked('src/focusbig.ts', content, 0.9)], opts('targetFn'), budget);
+    expect(included.reduce((s, f) => s + f.accurateTokens, 0)).toBeLessThanOrEqual(budget.effectiveBudget);
+  });
+});
+
+describe('fitToBudget focus fairness', () => {
+  // Two large files the query matches equally. Spending the leftover on the first file's biggest
+  // focus step used to leave the second with a bare skeleton (matplotlib-25332: the gold file at
+  // rank 3 stayed at 9% while rank 2 took 9k tokens of extra bodies).
+  const source = () => {
+    const filler = Array.from({ length: 30 }, (_, i) => `export function filler${i}(x: number) {\n  const a = x + ${i};\n  return a * ${i};\n}`);
+    const targets = Array.from({ length: 8 }, (_, k) => [
+      `export function target_${k}(x: number) {`,
+      ...Array.from({ length: 30 }, (_, j) => `  const step${j} = compute_${k}_${j}(x) + ${j};`),
+      '  return x;',
+      '}',
+    ].join('\n'));
+    return [...filler, ...targets].join('\n');
+  };
+
+  it('gives every file a first focus step before any file takes a bigger one', async () => {
+    const content = source();
+    const ladder = (await buildFocus(content, 'a.ts', 'target'))!;
+    const t2 = estimateFast(compressTier2(compressTier1(content, 'typescript'), 'typescript'));
+    const first = estimateFast(ladder[0]);
+    const biggest = estimateFast(ladder[ladder.length - 1]);
+    // The scenario only means something if the biggest step costs more than a second first step.
+    expect(biggest - t2).toBeGreaterThan(2 * (first - t2));
+
+    const top = 'export const small = 1;';
+    const effectiveBudget = 2 * first + estimateFast(top) + 40;
+    const { included } = await fitToBudget(
+      [makeRanked('src/fairTop.ts', top, 0.95), makeRanked('src/fairA.ts', content, 0.9), makeRanked('src/fairB.ts', content, 0.8)],
+      { pinned: [], compress: 'partial', upgradeOrder: 'depth', focusQuery: 'target' },
+      { maxTokens: effectiveBudget, reserveForResponse: 0, reserveForPrompt: 0, effectiveBudget },
+    );
+    expect(included.map(f => f.compressionLevel).slice(1)).toEqual(['focus', 'focus']);
+  });
+});
+
+describe('fitToBudget focus never costs a file its whole-file upgrade', () => {
+  // Without a focus option the leftover budget makes the medium file whole. Focus steps for the
+  // large file above it must only spend what that leaves (benchmark: sklearn-10508 and five more
+  // instances lost a whole gold file to focus steps taken for the file ranked above it).
+  it('upgrades a medium file whole before spending leftover on a large file focus', async () => {
+    const large = Array.from({ length: 30 }, (_, i) => `export function filler${i}(x: number) {\n  const a = x + ${i};\n  return a * ${i};\n}`)
+      .concat(Array.from({ length: 8 }, (_, k) => [
+        `export function target_${k}(x: number) {`,
+        ...Array.from({ length: 30 }, (_, j) => `  const step${j} = compute_${k}_${j}(x) + ${j};`),
+        '  return x;',
+        '}',
+      ].join('\n'))).join('\n');
+    const medium = Array.from({ length: 25 }, (_, i) => `export function mid${i}(x: number) {\n  const a = x + ${i};\n  const b = a * ${i};\n  return b - a;\n}`).join('\n');
+    const top = 'export const small = 1;';
+    const t2 = (c: string) => estimateFast(compressTier2(compressTier1(c, 'typescript'), 'typescript'));
+    const floor = estimateFast((await buildFocus(large, 'a.ts', 'target'))![0]);
+    const slack = 300;
+    expect(floor - t2(large)).toBeGreaterThan(slack + 100); // otherwise the scenario proves nothing
+
+    const effectiveBudget = estimateFast(top) + t2(large) + estimateFast(medium) + slack;
+    const { included } = await fitToBudget(
+      [makeRanked('src/wTop.ts', top, 0.95), makeRanked('src/wLarge.ts', large, 0.9), makeRanked('src/wMedium.ts', medium, 0.8)],
+      { pinned: [], compress: 'partial', upgradeOrder: 'depth', focusQuery: 'target' },
+      { maxTokens: effectiveBudget, reserveForResponse: 0, reserveForPrompt: 0, effectiveBudget },
+    );
+    expect(included.find(f => f.path === 'src/wMedium.ts')?.compressionLevel).toBe('none');
+  });
+});
+
+describe('fitToBudget rank-1 whole file is deferred when it would take most of the budget', () => {
+  // A wrong rank-1 file delivered whole used to starve the files below it (matplotlib: the gold
+  // file at rank 2 or 3 stayed a skeleton). The top file now gets focus first and goes whole only
+  // from what the others leave.
+  const large = Array.from({ length: 30 }, (_, i) => `export function filler${i}(x: number) {\n  const a = x + ${i};\n  return a * ${i};\n}`)
+    .concat(Array.from({ length: 8 }, (_, k) => [
+      `export function target_${k}(x: number) {`,
+      ...Array.from({ length: 30 }, (_, j) => `  const step${j} = compute_${k}_${j}(x) + ${j};`),
+      '  return x;',
+      '}',
+    ].join('\n'))).join('\n');
+  const medium = Array.from({ length: 25 }, (_, i) => `export function mid${i}(x: number) {\n  const a = x + ${i};\n  const b = a * ${i};\n  return b - a;\n}`).join('\n');
+  const t2 = (c: string) => estimateFast(compressTier2(compressTier1(c, 'typescript'), 'typescript'));
+  // Whole files are charged at their tiktoken count, not the fast estimate.
+  const accurate = async (c: string, name: string) =>
+    (await estimateAccurateBatch([makeRanked(name, c).absolutePath])).values().next().value as number;
+  const run = (effectiveBudget: number, focusQuery?: string) => fitToBudget(
+    [makeRanked('src/r1Large.ts', large, 0.95), makeRanked('src/r1Medium.ts', medium, 0.8)],
+    { pinned: [], compress: 'partial', upgradeOrder: 'depth', focusQuery },
+    { maxTokens: effectiveBudget, reserveForResponse: 0, reserveForPrompt: 0, effectiveBudget },
+  );
+
+  it('gives the second file its whole upgrade when the top file would otherwise take the budget', async () => {
+    const budget = (await accurate(large, 'src/r1Large.ts')) + t2(medium) + 50;
+    expect(await accurate(large, 'src/r1Large.ts')).toBeGreaterThan(budget * 0.6);
+    expect(estimateFast(medium) - t2(medium)).toBeGreaterThan(50); // medium cannot go whole in the leftover of a whole top file
+    const { included } = await run(budget, 'target');
+    expect(included.find(f => f.path === 'src/r1Medium.ts')?.compressionLevel).toBe('none');
+    expect(included.reduce((n, f) => n + f.accurateTokens, 0)).toBeLessThanOrEqual(budget);
+  });
+
+  it('still delivers the top file whole when there is room for everything', async () => {
+    const { included } = await run((await accurate(large, 'src/r1Large.ts')) + (await accurate(medium, 'src/r1Medium.ts')) + 100, 'target');
+    expect(included.map(f => f.compressionLevel)).toEqual(['none', 'none']);
+  });
+
+  it('is unchanged without a focusQuery', async () => {
+    const budget = (await accurate(large, 'src/r1Large.ts')) + t2(medium) + 50;
+    const { included } = await run(budget);
+    expect(included.find(f => f.path === 'src/r1Large.ts')?.compressionLevel).toBe('none');
   });
 });
